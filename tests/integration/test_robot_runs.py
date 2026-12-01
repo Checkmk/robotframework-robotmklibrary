@@ -4,12 +4,13 @@ import io
 from collections.abc import Sequence
 from pathlib import Path
 
+import pytest
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from robot import run as run_robot
 
-from RobotmkLibrary.instrumentation.listener import RobotmkListener
+from RobotmkLibrary.instrumentation.listener import Exporters, RobotmkListener
 
 SUITES = Path(__file__).parent / "suites"
 
@@ -21,8 +22,7 @@ class _InMemoryListener(RobotmkListener):
         self.spans = InMemorySpanExporter()
         self.logs = InMemoryLogRecordExporter()
         super().__init__(
-            span_exporter=self.spans,
-            log_exporter=self.logs,
+            exporters=Exporters(self.spans, self.logs),
             export_control_structures=export_control_structures,
         )
 
@@ -190,16 +190,17 @@ def test_other_instrumentations_nest_below_the_running_keyword() -> None:
     assert other.instrumentation_scope.name == "other-instrumentation"
 
 
-def test_an_unreachable_collector_does_not_fail_the_run() -> None:
+@pytest.mark.parametrize("protocol", ["http/protobuf", "grpc"])
+def test_an_unreachable_collector_does_not_fail_the_run(protocol: str) -> None:
     """An unreachable collector neither fails nor stalls the run.
 
-    demo.robot runs with the real OTLP exporters pointed at a closed port and a
-    one-second timeout. Outcome: robot returns 0.
+    demo.robot runs with the real OTLP exporters of each protocol pointed at a
+    closed port and a one-second timeout. Outcome: robot returns 0.
     """
     return_code: int = run_robot(
         str(SUITES / "demo.robot"),
         test="Passes",
-        listener="RobotmkLibrary.instrumentation.listener.RobotmkListener;endpoint=http://127.0.0.1:9;timeout=1",
+        listener=f"RobotmkLibrary.instrumentation.listener.RobotmkListener;protocol={protocol};endpoint=http://127.0.0.1:9;timeout=1",
         output=None,
         log=None,
         report=None,

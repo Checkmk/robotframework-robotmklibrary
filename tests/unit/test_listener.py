@@ -8,6 +8,18 @@ from typing import TypedDict, Unpack
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+    OTLPLogExporter as GrpcLogExporter,
+)
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+    OTLPSpanExporter as GrpcSpanExporter,
+)
+from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+    OTLPLogExporter as HttpLogExporter,
+)
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+    OTLPSpanExporter as HttpSpanExporter,
+)
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -17,6 +29,7 @@ from RobotmkLibrary import __version__
 from RobotmkLibrary.instrumentation._exceptions import (
     GlobalLoggerProviderAlreadySetError,
     GlobalTracerProviderAlreadySetError,
+    UnsupportedProtocolError,
 )
 from RobotmkLibrary.instrumentation._logs import (
     LoggerProvider,
@@ -24,7 +37,7 @@ from RobotmkLibrary.instrumentation._logs import (
     set_logger_provider,
 )
 from RobotmkLibrary.instrumentation._protocols import StatusResult
-from RobotmkLibrary.instrumentation.listener import RobotmkListener
+from RobotmkLibrary.instrumentation.listener import Exporters, RobotmkListener
 
 PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
@@ -94,7 +107,7 @@ class _InMemoryListener(RobotmkListener):
     def __init__(self, **options: Unpack[ListenerOptions]) -> None:
         self.spans = InMemorySpanExporter()
         self.logs = InMemoryLogRecordExporter()
-        super().__init__(span_exporter=self.spans, log_exporter=self.logs, **options)
+        super().__init__(exporters=Exporters(self.spans, self.logs), **options)
 
 
 @contextmanager
@@ -863,3 +876,55 @@ def test_close_without_a_run_is_harmless() -> None:
     """
     with _make_listener():
         pass
+
+
+@pytest.mark.parametrize(
+    ("protocol", "environment", "expected"),
+    [
+        pytest.param(None, None, (HttpSpanExporter, HttpLogExporter), id="default"),
+        pytest.param("grpc", None, (GrpcSpanExporter, GrpcLogExporter), id="argument"),
+        pytest.param(
+            None, "grpc", (GrpcSpanExporter, GrpcLogExporter), id="environment"
+        ),
+        pytest.param(
+            "http/protobuf",
+            "grpc",
+            (HttpSpanExporter, HttpLogExporter),
+            id="argument-over-environment",
+        ),
+    ],
+)
+def test_the_protocol_selects_the_otlp_exporters(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: str | None,
+    environment: str | None,
+    expected: tuple[type, type],
+) -> None:
+    """The protocol argument, then OTEL_EXPORTER_OTLP_PROTOCOL, selects HTTP or gRPC.
+
+    Exporters are created with the argument and the variable set or unset.
+    Outcome: HTTP without either, otherwise the argument wins over the variable.
+    """
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_PROTOCOL", raising=False)
+    if environment is not None:
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", environment)
+
+    exporters = Exporters.otlp(
+        protocol=protocol,
+        endpoint="http://127.0.0.1:9",
+        headers=None,
+        certificate=None,
+        timeout=1,
+    )
+
+    assert (type(exporters.span), type(exporters.log)) == expected
+
+
+def test_an_unknown_protocol_is_refused() -> None:
+    """A protocol other than http/protobuf or grpc raises.
+
+    The listener is constructed with protocol=http/json. Outcome:
+    UnsupportedProtocolError naming the protocol.
+    """
+    with pytest.raises(UnsupportedProtocolError, match="'http/json'"):
+        RobotmkListener(protocol="http/json")

@@ -23,3 +23,13 @@ class GlobalLoggerProviderAlreadySetError(RuntimeError):
             f"{type(registered).__module__}.{type(registered).__name__}; "
             "another instrumentation configured OpenTelemetry before the listener"
         )
+
+
+class UnsupportedProtocolError(ValueError):
+    """The OTLP protocol is neither ``http/protobuf`` nor ``grpc``."""
+
+    def __init__(self, protocol: str) -> None:
+        """Name the rejected protocol."""
+        super().__init__(
+            f"Unsupported OTLP protocol {protocol!r}; use 'http/protobuf' or 'grpc'"
+        )
