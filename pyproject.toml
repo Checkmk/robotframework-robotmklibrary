@@ -1,6 +1,6 @@
 [project]
 name = "robotframework-robotmklibrary"
-version = "0.0.4"
+version = "0.1.0"
 description = "A Robot Framework keyword library intended to be used with Robotmk."
 readme = "README.md"
 authors = [
