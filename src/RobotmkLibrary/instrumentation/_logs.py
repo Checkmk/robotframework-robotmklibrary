@@ -15,12 +15,16 @@ from opentelemetry._logs import (
     get_logger_provider,
     set_logger_provider,
 )
+from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+    OTLPLogExporter as GrpcLogExporter,
+)
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExporter
 
 __all__ = [
     "BatchLogRecordProcessor",
+    "GrpcLogExporter",
     "LogRecordExporter",
     "Logger",
     "LoggerProvider",

@@ -16,8 +16,8 @@ Library    RobotmkLibrary
 `RobotmkLibrary.instrumentation.listener.RobotmkListener` exports a robot run as one OpenTelemetry
 trace: the root span is the top level suite, child suites, tests and keywords nest
 below it, and every log message becomes a log record of the innermost open span.
-The export goes over OTLP/HTTP to the collector of a Checkmk site, which stores the
-data in its synthetic monitoring database.
+The export goes over OTLP/HTTP or OTLP/gRPC to the collector of a Checkmk site, which
+stores the data in its synthetic monitoring database.
 
 ### Usage
 
@@ -26,6 +26,13 @@ pip install robotframework-robotmklibrary
 export OTEL_EXPORTER_OTLP_ENDPOINT=https://site.example.com:4318
 export CHECKMK_RESOURCE_ATTRIBUTES=cmk.application=otel_demo,cmk.suite=otel_demo_http,cmk.variant=,cmk.machine_id=426f61d315ae408796589657a55d53a1,cmk.plan_run_id=run-1,cmk.attempt=1
 robot --listener RobotmkLibrary.instrumentation.listener.RobotmkListener suite.robot
+```
+
+For OTLP/gRPC, select the protocol:
+
+```sh
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://site.example.com:4317
 ```
 
 `CHECKMK_RESOURCE_ATTRIBUTES` has the format of `OTEL_RESOURCE_ATTRIBUTES`:
@@ -40,8 +47,9 @@ every attempt of a plan.
 
 | Argument | Fallback | Meaning |
 | --- | --- | --- |
-| `endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | base URL of the collector; `/v1/traces` and `/v1/logs` are appended |
-| `headers` | `OTEL_EXPORTER_OTLP_HEADERS` | HTTP headers sent with every export request, as comma separated `key=value` pairs, e.g. `Authorization=Basic ...` for a receiver with basic auth |
+| `protocol` | `OTEL_EXPORTER_OTLP_PROTOCOL`, `http/protobuf` | `http/protobuf` or `grpc` |
+| `endpoint` | `OTEL_EXPORTER_OTLP_ENDPOINT` | base URL of the collector; over HTTP `/v1/traces` and `/v1/logs` are appended, over gRPC it is used as is, and an `http://` URL means an unencrypted channel |
+| `headers` | `OTEL_EXPORTER_OTLP_HEADERS` | HTTP headers or gRPC metadata sent with every export request, as comma separated `key=value` pairs, e.g. `Authorization=Basic ...` for a receiver with basic auth |
 | `certificate` | `OTEL_EXPORTER_OTLP_CERTIFICATE` | CA bundle for the server certificate |
 | `timeout` | `OTEL_EXPORTER_OTLP_TIMEOUT`, 10 seconds | export timeout in seconds |
 | `export_control_structures` | `false` | spans for `FOR`, `WHILE`, `IF`, `TRY` and `VAR` |

@@ -4,9 +4,10 @@ Each robot run spans a new trace. The top level suite spans the root span,
 child suites are nested spans below the root span. Log messages are exported as
 OTLP logs.
 
-Logs and traces get exported over OTLP/HTTP, configured through the listener
-arguments or the standard ``OTEL_EXPORTER_OTLP_*`` envrionment variables:
+Logs and traces get exported over OTLP/HTTP or OTLP/gRPC, configured through the
+listener arguments or the standard ``OTEL_EXPORTER_OTLP_*`` envrionment variables:
 
+    - ``OTEL_EXPORTER_OTLP_PROTOCOL``: ``http/protobuf`` (default) or ``grpc``.
     - ``OTEL_RESOURCE_ATTRIBUTES``: Additional resource attributes.
     ``CHECKMK_RESOURCE_ATTRIBUTES`` takes precendence.
     - ``OTEL_EXPORTER_OTLP_ENDPOINT``: Base URL of the collector.
@@ -31,6 +32,7 @@ Usage::
 
     robot --listener RobotmkLibrary.instrumentation.listener.RobotmkListener suite.robot
     robot --listener "RobotmkLibrary.instrumentation.listener.RobotmkListener;endpoint=https://site:4318;timeout=5" suite.robot
+    robot --listener "RobotmkLibrary.instrumentation.listener.RobotmkListener;protocol=grpc;endpoint=https://site:4317" suite.robot
 
 """
 
@@ -42,11 +44,16 @@ from contextlib import contextmanager
 from contextvars import Token
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, assert_never
+from pathlib import Path
+from typing import Final, Self, assert_never
 from urllib.parse import unquote
 
+from grpc import ssl_channel_credentials
 from opentelemetry import context, trace
 from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+    OTLPSpanExporter as GrpcSpanExporter,
+)
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -58,9 +65,11 @@ from RobotmkLibrary import __version__
 from ._exceptions import (
     GlobalLoggerProviderAlreadySetError,
     GlobalTracerProviderAlreadySetError,
+    UnsupportedProtocolError,
 )
 from ._logs import (
     BatchLogRecordProcessor,
+    GrpcLogExporter,
     LoggerProvider,
     LogRecordExporter,
     OTLPLogExporter,
@@ -149,6 +158,72 @@ def _parse_key_value_pairs(pairs: str | None) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class Exporters:
+    """A span exporter and a log record exporter, always created and replaced together."""
+
+    span: SpanExporter
+    log: LogRecordExporter
+
+    @classmethod
+    def otlp(
+        cls,
+        *,
+        protocol: str | None,
+        endpoint: str | None,
+        headers: dict[str, str] | None,
+        certificate: str | None,
+        timeout: float | None,
+    ) -> Self:
+        """Create the OTLP exporters for the chosen protocol."""
+        match (
+            protocol or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL") or "http/protobuf"
+        ):
+            case "http/protobuf":
+                return cls(
+                    OTLPSpanExporter(
+                        endpoint=None
+                        if endpoint is None
+                        else f"{endpoint.rstrip('/')}/v1/traces",
+                        certificate_file=certificate,
+                        headers=headers,
+                        timeout=timeout,
+                    ),
+                    OTLPLogExporter(
+                        endpoint=None
+                        if endpoint is None
+                        else f"{endpoint.rstrip('/')}/v1/logs",
+                        certificate_file=certificate,
+                        headers=headers,
+                        timeout=timeout,
+                    ),
+                )
+            case "grpc":
+                credentials = (
+                    None
+                    if certificate is None
+                    else ssl_channel_credentials(
+                        root_certificates=Path(certificate).read_bytes()
+                    )
+                )
+                return cls(
+                    GrpcSpanExporter(
+                        endpoint=endpoint,
+                        credentials=credentials,
+                        headers=headers,
+                        timeout=timeout,
+                    ),
+                    GrpcLogExporter(
+                        endpoint=endpoint,
+                        credentials=credentials,
+                        headers=headers,
+                        timeout=timeout,
+                    ),
+                )
+            case other:
+                raise UnsupportedProtocolError(other)
+
+
 class RobotmkListener:
     """Listener (API v3) exporting the run as one trace with correlated log records.
 
@@ -163,6 +238,7 @@ class RobotmkListener:
     def __init__(  # noqa: PLR0913
         self,
         *,
+        protocol: str | None = None,
         endpoint: str | None = None,
         headers: str | None = None,
         certificate: str | None = None,
@@ -172,13 +248,14 @@ class RobotmkListener:
         max_log_length: int = 500,
         max_image_size: int = 2 * _MEBIBYTE,
         max_image_size_total: int = 8 * _MEBIBYTE,
-        span_exporter: SpanExporter | None = None,
-        log_exporter: LogRecordExporter | None = None,
+        exporters: Exporters | None = None,
     ) -> None:
         """Create the OTel exporters and providers and register the providers as the globals.
 
-        - ``endpoint``: base URL of the collector; ``/v1/traces`` and ``/v1/logs`` are appended.
-        - ``headers``: HTTP headers sent with every export request, as comma separated
+        - ``protocol``: ``http/protobuf`` or ``grpc``.
+        - ``endpoint``: base URL of the collector; over HTTP ``/v1/traces`` and ``/v1/logs``
+          are appended, over gRPC it is used as is.
+        - ``headers``: HTTP headers or gRPC metadata sent with every export request, as comma separated
           ``key=value`` pairs, e.g. ``Authorization=Basic ...`` for a receiver with basic auth.
         - ``certificate``: CA bundle to verify the collector's certificate.
         - ``timeout``: export timeout in seconds.
@@ -187,19 +264,13 @@ class RobotmkListener:
         - ``max_log_length``: log bodies are cut at this length.
         - ``max_image_size``: base64 bytes above which an embedded screenshot is dropped.
         - ``max_image_size_total``: base64 bytes of all screenshots of a run above which the rest is dropped.
-        - ``span_exporter``, ``log_exporter``: seam to replace the OTLP exporters in tests.
+        - ``exporters``: seam to replace the OTLP exporters in tests.
         """
-        parsed_headers = _parse_key_value_pairs(headers) or None
-        self._span_exporter: SpanExporter = span_exporter or OTLPSpanExporter(
-            endpoint=None if endpoint is None else f"{endpoint.rstrip('/')}/v1/traces",
-            certificate_file=certificate,
-            headers=parsed_headers,
-            timeout=timeout,
-        )
-        self._log_exporter: LogRecordExporter = log_exporter or OTLPLogExporter(
-            endpoint=None if endpoint is None else f"{endpoint.rstrip('/')}/v1/logs",
-            certificate_file=certificate,
-            headers=parsed_headers,
+        self._exporters = exporters or Exporters.otlp(
+            protocol=protocol,
+            endpoint=endpoint,
+            headers=_parse_key_value_pairs(headers) or None,
+            certificate=certificate,
             timeout=timeout,
         )
         self._export_control_structures = export_control_structures
@@ -334,7 +405,7 @@ class RobotmkListener:
         )
         self._tracer_provider = TracerProvider(resource=resource)
         self._tracer_provider.add_span_processor(
-            BatchSpanProcessor(self._span_exporter)
+            BatchSpanProcessor(self._exporters.span)
         )
         trace.set_tracer_provider(self._tracer_provider)
         if (
@@ -344,7 +415,7 @@ class RobotmkListener:
         self._otel_tracer = self._tracer_provider.get_tracer(_SCOPE, __version__)
         self._logger_provider = LoggerProvider(resource=resource)
         self._logger_provider.add_log_record_processor(
-            BatchLogRecordProcessor(self._log_exporter)
+            BatchLogRecordProcessor(self._exporters.log)
         )
         set_logger_provider(self._logger_provider)
         if (logger_provider := get_logger_provider()) is not self._logger_provider:
